@@ -138,10 +138,12 @@ export class MyMCP extends McpAgent {
           start: act?.start_date_local ?? null,
           description: act?.description ?? null,
         };
-        const raw = (await this.icu(`/activity/${id}/streams.json?types=latlng,heartrate,distance,time`)) as any;
+        const raw = (await this.icu(`/activity/${id}/streams.json?types=latlng,heartrate,distance,time,cadence,velocity_smooth,fixed_altitude,altitude,stance_time,vertical_oscillation,step_length`)) as any;
         const list: any[] = Array.isArray(raw) ? raw : Object.entries(raw ?? {}).map(([type, v]: [string, any]) => ({ type, ...(v ?? {}) }));
         const get = (t: string) => list.find((s) => s && s.type === t);
         const ll = get("latlng"), hr = get("heartrate"), dist = get("distance"), tm = get("time");
+        const cad = get("cadence"), vel = get("velocity_smooth"), alt = get("fixed_altitude") ?? get("altitude"), gct = get("stance_time"), vosc = get("vertical_oscillation"), stl = get("step_length");
+        const at = (st: any, i: number, k = 1) => (st?.data?.[i] == null ? null : r(st.data[i], k));
         const lat: number[] = ll?.data ?? [], lng: number[] = ll?.data2 ?? [];
         const n = Math.min(lat.length, lng.length);
         const d: number[] = dist?.data ?? [];
@@ -156,7 +158,7 @@ export class MyMCP extends McpAgent {
         const r = (x: number, k: number) => (x == null ? null : Math.round(x * 10 ** k) / 10 ** k);
         const points = keep
           .filter((_, j) => j % step === 0)
-          .map((i) => ({ lat: r(lat[i], 5), lng: r(lng[i], 5), hr: hr?.data?.[i] ?? null, dist_m: d.length ? Math.round(d[i]) : null, t_s: tm?.data?.[i] ?? null }));
+          .map((i) => ({ lat: r(lat[i], 5), lng: r(lng[i], 5), hr: hr?.data?.[i] ?? null, dist_m: d.length ? Math.round(d[i]) : null, t_s: tm?.data?.[i] ?? null, speed_ms: at(vel, i, 2), cadence_spm: cad?.data?.[i] == null ? null : Math.round(cad.data[i] * 2), alt_m: at(alt, i, 1), gct_ms: at(gct, i, 0), vert_osc_mm: at(vosc, i, 0), step_len_mm: at(stl, i, 0) }));
         return { content: [{ type: "text", text: JSON.stringify({ ...meta, trimmed_m: trimMeters, points }) }] };
       },
     );
@@ -172,7 +174,30 @@ export class MyMCP extends McpAgent {
         return { content: [{ type: "text", text: JSON.stringify({ ok: true, id: activityId, description: (data as any)?.description ?? description }) }] };
       },
     );
+
+    this.server.tool(
+      "getActivityIntervals",
+      {
+        activityId: z.string().regex(/^i?[0-9]{1,15}$/).describe("Activity id from getRecentActivities"),
+      },
+      async ({ activityId }) => {
+        const data = (await this.icu(`/activity/${activityId}/intervals`)) as any;
+        const list: any[] = Array.isArray(data?.icu_intervals) ? data.icu_intervals : Array.isArray(data) ? data : [];
+        const keys = [
+          "type", "label", "start_index", "end_index", "start_time", "elapsed_time", "moving_time", "distance",
+          "average_heartrate", "max_heartrate", "min_heartrate", "average_speed", "max_speed", "gap",
+          "average_cadence", "average_stride", "average_stance_time", "average_vertical_oscillation",
+          "average_step_length", "total_elevation_gain", "zone", "intensity", "training_load", "decoupling",
+        ];
+        const intervals = list.map((iv) => Object.fromEntries(keys.filter((k) => iv?.[k] !== undefined).map((k) => [k, iv[k]])));
+        return { content: [{ type: "text", text: JSON.stringify({ id: activityId, count: intervals.length, intervals }) }] };
+      },
+    );
   }
+}
+
+function esc(s: string) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
 }
 
 function loginPage(state: string, error: string) {
@@ -180,9 +205,9 @@ function loginPage(state: string, error: string) {
   <title>Intervals.icu MCP</title>
   <body style="font-family:system-ui;max-width:20rem;margin:4rem auto">
   <h2>Intervals.icu MCP</h2>
-  <p style="color:#c00">${error}</p>
+  <p style="color:#c00">${esc(error)}</p>
   <form method="post">
-    <input type="hidden" name="state" value="${state}">
+    <input type="hidden" name="state" value="${esc(state)}">
     <input type="password" name="password" placeholder="Password" autofocus
            style="width:100%;padding:.5rem;margin-bottom:.5rem">
     <button style="width:100%;padding:.5rem">Authorize</button>
