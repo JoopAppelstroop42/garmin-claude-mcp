@@ -109,6 +109,69 @@ export class MyMCP extends McpAgent {
         return { content: [{ type: "text", text: JSON.stringify(data) }] };
       },
     );
+
+    this.server.tool(
+      "getActivityTrack",
+      {
+        activityId: z
+          .string()
+          .regex(/^(latest|i?[0-9]{1,15})$/)
+          .describe("Activity id from getRecentActivities (e.g. i221425875), or 'latest' for the most recent run"),
+        maxPoints: z.number().int().min(50).max(1000).optional().describe("Downsample to at most this many points, default 400"),
+        trimMeters: z.number().min(0).max(1000).optional().describe("Privacy: drop the first and last N meters of the route, default 200"),
+      },
+      async ({ activityId, maxPoints = 400, trimMeters = 200 }) => {
+        let id = activityId;
+        let meta: Record<string, unknown> = {};
+        if (id === "latest") {
+          const oldest = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
+          const acts = (await this.icu(`/athlete/${athlete}/activities?oldest=${oldest}`)) as any[];
+          const runs = (Array.isArray(acts) ? acts : []).filter((a) => a.type === "Run");
+          runs.sort((a, b) => String(b.start_date_local).localeCompare(String(a.start_date_local)));
+          if (!runs.length) return { content: [{ type: "text", text: JSON.stringify({ id: null, points: [] }) }] };
+          id = String(runs[0].id);
+        }
+        const act = (await this.icu(`/activity/${id}`)) as any;
+        meta = {
+          id,
+          name: act?.name ?? null,
+          start: act?.start_date_local ?? null,
+          description: act?.description ?? null,
+        };
+        const raw = (await this.icu(`/activity/${id}/streams.json?types=latlng,heartrate,distance,time`)) as any;
+        const list: any[] = Array.isArray(raw) ? raw : Object.entries(raw ?? {}).map(([type, v]: [string, any]) => ({ type, ...(v ?? {}) }));
+        const get = (t: string) => list.find((s) => s && s.type === t);
+        const ll = get("latlng"), hr = get("heartrate"), dist = get("distance"), tm = get("time");
+        const lat: number[] = ll?.data ?? [], lng: number[] = ll?.data2 ?? [];
+        const n = Math.min(lat.length, lng.length);
+        const d: number[] = dist?.data ?? [];
+        const total = d.length ? d[d.length - 1] : 0;
+        const keep: number[] = [];
+        for (let i = 0; i < n; i++) {
+          if (lat[i] == null || lng[i] == null) continue;
+          if (d.length && (d[i] < trimMeters || d[i] > total - trimMeters)) continue;
+          keep.push(i);
+        }
+        const step = Math.max(1, Math.ceil(keep.length / maxPoints));
+        const r = (x: number, k: number) => (x == null ? null : Math.round(x * 10 ** k) / 10 ** k);
+        const points = keep
+          .filter((_, j) => j % step === 0)
+          .map((i) => ({ lat: r(lat[i], 5), lng: r(lng[i], 5), hr: hr?.data?.[i] ?? null, dist_m: d.length ? Math.round(d[i]) : null, t_s: tm?.data?.[i] ?? null }));
+        return { content: [{ type: "text", text: JSON.stringify({ ...meta, trimmed_m: trimMeters, points }) }] };
+      },
+    );
+
+    this.server.tool(
+      "setActivityDescription",
+      {
+        activityId: z.string().regex(/^i?[0-9]{1,15}$/).describe("Activity id from getRecentActivities"),
+        description: z.string().max(4000).describe("New description (e.g. a run analysis). Replaces the existing description."),
+      },
+      async ({ activityId, description }) => {
+        const data = await this.icu(`/activity/${activityId}`, { method: "PUT", body: JSON.stringify({ description }) });
+        return { content: [{ type: "text", text: JSON.stringify({ ok: true, id: activityId, description: (data as any)?.description ?? description }) }] };
+      },
+    );
   }
 }
 
