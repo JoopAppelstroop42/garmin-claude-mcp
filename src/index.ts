@@ -4,6 +4,7 @@ import { z } from "zod";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 
 const BASE = "https://intervals.icu/api/v1";
+const GARMIN_BASE = "https://personal.connectapi.garmin.com";
 
 export class MyMCP extends McpAgent {
   server = new McpServer({ name: "Intervals.icu", version: "1.0.0" });
@@ -25,6 +26,46 @@ export class MyMCP extends McpAgent {
     } catch {
       return { ok: true, raw: text };
     }
+  }
+
+  // Garmin Connect Personal API (read-only). Key in secret GARMIN_API_KEY; bearer token (24 h) cached in memory and KV.
+  private garminToken: { token: string; exp: number } | null = null;
+
+  private async garminBearer(force = false): Promise<string> {
+    const env = this.env as any;
+    const key: string | undefined = env.GARMIN_API_KEY;
+    if (!key) throw new Error("GARMIN_API_KEY is not set in Cloudflare");
+    const now = Date.now() / 1000;
+    if (!force && this.garminToken && this.garminToken.exp - now > 3600) return this.garminToken.token;
+    const kv = env.OAUTH_KV as KVNamespace | undefined;
+    if (!force && kv) {
+      const cached = (await kv.get("garmin_personal_token", "json")) as { token: string; exp: number } | null;
+      if (cached && cached.exp - now > 3600) return (this.garminToken = cached).token;
+    }
+    const res = await fetch(`${GARMIN_BASE}/personalapitoken-service/personal-api/personal-api-key/token`, {
+      method: "POST",
+      headers: { Accept: "*/*", Authorization: `ApiKey ${key}` },
+    });
+    if (!res.ok) throw new Error(`Garmin token ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    const token = (await res.text()).trim();
+    let exp = now + 23 * 3600;
+    try {
+      const p = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+      if (typeof p.exp === "number") exp = p.exp;
+    } catch {}
+    this.garminToken = { token, exp };
+    if (kv) await kv.put("garmin_personal_token", JSON.stringify(this.garminToken), { expirationTtl: Math.min(86400, Math.max(60, Math.floor(exp - now))) });
+    return token;
+  }
+
+  private async garmin(path: string, params: Record<string, string> = {}) {
+    const qs = new URLSearchParams(params).toString();
+    const url = `${GARMIN_BASE}${path}${qs ? `?${qs}` : ""}`;
+    let res = await fetch(url, { headers: { Accept: "application/json", Authorization: `Bearer ${await this.garminBearer()}` } });
+    if (res.status === 401) res = await fetch(url, { headers: { Accept: "application/json", Authorization: `Bearer ${await this.garminBearer(true)}` } });
+    if (!res.ok) throw new Error(`Garmin ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    const text = await res.text();
+    return text ? JSON.parse(text) : null;
   }
 
   async init() {
@@ -191,6 +232,69 @@ export class MyMCP extends McpAgent {
         ];
         const intervals = list.map((iv) => Object.fromEntries(keys.filter((k) => iv?.[k] !== undefined).map((k) => [k, iv[k]])));
         return { content: [{ type: "text", text: JSON.stringify({ id: activityId, count: intervals.length, intervals }) }] };
+      },
+    );
+
+    // ---- Garmin Connect Personal API (read-only) ----
+    const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+    const ranged: Record<string, (s: string, e: string) => [string, Record<string, string>]> = {
+      sleepSummaries: (s, e) => ["/sleep-service/sleep/dailySleepSummariesByDate", { startDate: s, endDate: e }],
+      stress: (s, e) => [`/usersummary-service/stats/stress/daily/${s}/${e}`, {}],
+      bodyBattery: (s, e) => ["/wellness-service/wellness/bodyBattery/reports/daily", { startDate: s, endDate: e }],
+      dailySummaries: (s, e) => ["/usersummary-service/v2/dailysummaries", { startDate: s, endDate: e }],
+      hrvSummaries: (s, e) => [`/hrv-service/hrv/daily/${s}/${e}`, {}],
+      vo2max: (s, e) => [`/metrics-service/metrics/maxmet/daily/${s}/${e}`, {}],
+      steps: (s, e) => [`/usersummary-service/stats/steps/daily/${s}/${e}`, {}],
+      weight: (s, e) => [`/weight-service/weight/range/${s}/${e}`, {}],
+      hydration: (s, e) => [`/usersummary-service/stats/hydration/daily/${s}/${e}`, {}],
+    };
+    const single: Record<string, (d: string) => [string, Record<string, string>]> = {
+      sleep: (d) => ["/sleep-service/sleep/dailySleep", { date: d }],
+      hrv: (d) => [`/hrv-service/hrv/${d}`, {}],
+      heartRate: (d) => ["/wellness-service/wellness/dailyHeartRate", { date: d }],
+      spo2: (d) => [`/wellness-service/wellness/daily/spo2acclimation/${d}`, {}],
+      fitnessAge: (d) => [`/fitnessage-service/fitnessage/v2/${d}`, {}],
+    };
+    // Long time series (per-minute samples) are thinned to about maxSamples items so answers stay readable.
+    const thin = (v: any, max: number): any => {
+      if (Array.isArray(v)) {
+        const step = v.length > max ? Math.ceil(v.length / max) : 1;
+        const out = v.filter((_, i) => i % step === 0).map((x) => thin(x, max));
+        return step > 1 ? { _thinned: true, originalLength: v.length, every: step, items: out } : out;
+      }
+      if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, thin(x, max)]));
+      return v;
+    };
+
+    this.server.tool(
+      "garminHealth",
+      {
+        metric: z
+          .enum(["heartRateZones", ...Object.keys(single), ...Object.keys(ranged)] as [string, ...string[]])
+          .describe(
+            "Garmin Connect data. Per day (use date): sleep (stages, score, skin temp if present), hrv, heartRate (all-day), spo2, fitnessAge. " +
+              "Per range (startDate/endDate, max 31 days): sleepSummaries, stress, bodyBattery, dailySummaries, hrvSummaries, vo2max, steps, weight, hydration. " +
+              "No dates: heartRateZones.",
+          ),
+        date: day.optional().describe("YYYY-MM-DD, for per-day metrics"),
+        startDate: day.optional().describe("YYYY-MM-DD, for range metrics"),
+        endDate: day.optional().describe("YYYY-MM-DD, for range metrics (inclusive)"),
+        maxSamples: z.number().int().min(10).max(2000).optional().describe("Thin long time series to about this many items, default 120"),
+      },
+      async ({ metric, date, startDate, endDate, maxSamples = 120 }) => {
+        let path: string, params: Record<string, string>;
+        if (metric in single) {
+          if (!date) throw new Error(`${metric} needs date`);
+          [path, params] = single[metric](date);
+        } else if (metric in ranged) {
+          if (!startDate || !endDate) throw new Error(`${metric} needs startDate and endDate`);
+          if ((Date.parse(endDate) - Date.parse(startDate)) / 86400000 > 31) throw new Error("range is limited to 31 days");
+          [path, params] = ranged[metric](startDate, endDate);
+        } else {
+          [path, params] = ["/biometric-service/heartRateZones/v2", {}];
+        }
+        const data = await this.garmin(path, params);
+        return { content: [{ type: "text", text: JSON.stringify({ metric, data: thin(data, maxSamples) }) }] };
       },
     );
   }
